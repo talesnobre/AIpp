@@ -1,377 +1,331 @@
-import streamlit as st
-import pandas as pd
-from PIL import Image
-import matplotlib.pyplot as plt
+import html
+from pathlib import Path
+
 import altair as alt
-import ast
+import matplotlib.pyplot as plt
+import pandas as pd
+import streamlit as st
+from PIL import Image
 
-def score_plot(scores):
-    plt.clf()
-    colors = ['#228B22', '#00FF7F', '#FFD700', '#FF0000', '#8B0000']
-    plt.pie(scores.tolist(), colors=colors, startangle=90, counterclock=False)
-    
-    plt.size = (5, 5)
-    my_circle = plt.Circle((0, 0), 0.75, color='#101414')
-    plt.title('Score', y=-0.07, fontsize=18, color='white')
+from aspect_extractor import extract_app_aspects, extract_top_sentences, parse_list_cell
 
-    avg = (scores[1] + 2*scores[2] + 3*scores[3] + 4*scores[4] + 5*scores[5]) / sum(scores.values.tolist())
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+IMAGES_DIR = BASE_DIR / "images"
 
-    plt.text(0, 0, f'{avg:.2f}',
-            fontsize=24, ha='center', va='center', color='white')
-    
-    p = plt.gcf()
-    p.gca().add_artist(my_circle)
 
-    return p
+@st.cache_data(show_spinner="Carregando avaliações...")
+def load_reviews_data() -> pd.DataFrame:
+    df = pd.read_csv(DATA_DIR / "games_sentiment.csv")
+    df["time_dt"] = pd.to_datetime(df["time"], dayfirst=True, errors="coerce")
+    df.sort_values("likes", inplace=True, ascending=False)
+    return df
 
-def count_pos_reviews_sentiment(reviews_sen):
-    count = 0
-    for sen in reviews_sen:
-        if sen == 1:
-            count += 1
-    
-    return count
 
-def count_neg_reviews_sentiment(reviews_sen):
-    count = 0
-    for sen in reviews_sen:
-        if sen == -1:
-            count += 1
-    
-    return count
+@st.cache_data(show_spinner=False)
+def compute_app_aspects(app_name: str, df_app: pd.DataFrame) -> dict:
+    return extract_app_aspects(
+        df_app["positive_sentences"],
+        df_app["negative_sentences"],
+        top_k=5,
+        min_mentions=10,
+    )
 
-def reviews_plot(df):
-    colors = ['#00cf0a', '#a80202']
 
-    count_pos = df.apply(count_pos_reviews_sentiment).sum()
-    count_neg = df.apply(count_neg_reviews_sentiment).sum()
+def score_plot(score_series: pd.Series):
+    ordered = score_series.value_counts().reindex([5, 4, 3, 2, 1], fill_value=0)
+    total = int(ordered.sum())
+    colors = ["#228B22", "#00FF7F", "#FFD700", "#FF4500", "#8B0000"]
 
-    plt.pie([count_pos, count_neg], colors=colors, startangle=90, counterclock=False)
-    
-    plt.size = (5, 5)
-    my_circle = plt.Circle((0, 0), 0.75, color='#101414')
-    plt.title('Reviews', y=-0.07, fontsize=18, color='white')
-    
-    percentage = (count_pos/(count_pos+count_neg)) * 100
+    fig, ax = plt.subplots(figsize=(4.5, 4.5))
+    ax.pie(ordered.tolist(), colors=colors, startangle=90, counterclock=False)
+    ax.add_artist(plt.Circle((0, 0), 0.72, color="#101414"))
 
-    plt.text(0, 0, f'{percentage:.2f}%',
-            fontsize=22, ha='center', va='center', color='white')
-    
-    p = plt.gcf()
-    p.gca().add_artist(my_circle)
+    avg = (
+        sum(star * int(ordered.get(star, 0)) for star in range(1, 6)) / total
+        if total > 0
+        else 0.0
+    )
+    ax.text(0, 0, f"{avg:.2f}", fontsize=24, ha="center", va="center", color="white")
+    ax.set_title("Nota Média (1–5★)", y=-0.07, fontsize=14, color="white")
+    ax.set_aspect("equal")
+    return fig
 
-    return p
 
-# Page configs
-st.set_page_config(
-    page_title='AIpp',
-    page_icon='🤖',
-)
+def reviews_plot(classifications_col: pd.Series):
+    count_pos = 0
+    count_neg = 0
+    for cell in classifications_col:
+        for val in parse_list_cell(cell):
+            if val == 1:
+                count_pos += 1
+            elif val == -1:
+                count_neg += 1
 
-# Creating the sidebar
-st.sidebar.success("Selecione uma pagina acima!")
+    total = count_pos + count_neg
+    percentage = (count_pos / total) * 100 if total > 0 else 0.0
 
-df = pd.read_csv("data/games_sentiment.csv")
-app_tags = pd.read_csv("data/app_tags.csv")
-df.sort_values('likes', inplace=True, ascending=False)
+    fig, ax = plt.subplots(figsize=(4.5, 4.5))
+    ax.pie(
+        [count_pos, count_neg] if total > 0 else [1, 0],
+        colors=["#00cf0a", "#a80202"],
+        startangle=90,
+        counterclock=False,
+    )
+    ax.add_artist(plt.Circle((0, 0), 0.72, color="#101414"))
+    ax.text(
+        0, 0, f"{percentage:.1f}%", fontsize=22, ha="center", va="center", color="white"
+    )
+    ax.set_title("Frases Positivas", y=-0.07, fontsize=14, color="white")
+    ax.set_aspect("equal")
+    return fig
 
-bot = Image.open('images/bot.png')
 
-st.markdown("<h1 style='text-align: center;'>AIpp</h1>", unsafe_allow_html=True)
-col1, col2, col3 = st.columns(3)
-col3.image(bot, use_column_width=True)
-# st.image(bot, width=300, use_column_width=False)
+def get_aspects_chart(aspects_result: dict) -> alt.Chart | None:
+    selected = aspects_result["positive"] + aspects_result["negative"]
+    if not selected:
+        return None
 
-def speech_balloon(text):
-    col2.markdown(f'<div class="speech-balloon" >{text}</div>', unsafe_allow_html=True)
-# CSS para estilizar o balão de fala
+    chart_df = pd.DataFrame(selected)
+    chart_df["Polaridade"] = chart_df["score"].apply(
+        lambda s: "Positiva" if s > 0 else "Negativa"
+    )
+
+    return (
+        alt.Chart(chart_df)
+        .mark_bar(cornerRadiusEnd=4)
+        .encode(
+            x=alt.X("score:Q", title="Score Discriminativo (Log-Odds vs. Baseline)"),
+            y=alt.Y("aspect:N", sort="-x", title="Característica"),
+            color=alt.Color(
+                "Polaridade:N",
+                scale=alt.Scale(
+                    domain=["Positiva", "Negativa"], range=["#00cf0a", "#e63946"]
+                ),
+            ),
+            tooltip=[
+                alt.Tooltip("aspect:N", title="Característica"),
+                alt.Tooltip("score:Q", title="Score Log-Odds", format=".2f"),
+                alt.Tooltip("positive_mentions:Q", title="Menções Positivas"),
+                alt.Tooltip("negative_mentions:Q", title="Menções Negativas"),
+                alt.Tooltip("approval_pct:Q", title="Aprovação (%)", format=".1f"),
+            ],
+        )
+        .properties(height=300)
+    )
+
+
+def get_scores_chart(df_app: pd.DataFrame) -> alt.Chart:
+    mean_df = (
+        df_app.dropna(subset=["time_dt"])
+        .groupby(df_app["time_dt"].dt.year)["score"]
+        .mean()
+        .reset_index()
+        .rename(columns={"time_dt": "ano", "score": "nota_media"})
+    )
+    mean_df["nota_media"] = mean_df["nota_media"].round(2)
+
+    hover = alt.selection_point(on="mouseover", fields=["ano"], nearest=True, empty=False)
+
+    line = (
+        alt.Chart(mean_df)
+        .mark_line(point=True)
+        .encode(
+            x=alt.X("ano:O", title="Ano", axis=alt.Axis(labelAngle=0)),
+            y=alt.Y("nota_media:Q", title="Nota Média", scale=alt.Scale(domain=[1, 5])),
+            tooltip=[
+                alt.Tooltip("ano:O", title="Ano"),
+                alt.Tooltip("nota_media:Q", title="Nota Média", format=".2f"),
+            ],
+        )
+    )
+
+    highlight = line.mark_circle(size=90).transform_filter(hover)
+    selectors = (
+        alt.Chart(mean_df)
+        .mark_rule(opacity=0)
+        .encode(x="ano:O")
+        .add_params(hover)
+    )
+
+    return alt.layer(line, highlight, selectors).configure_axis(titleFontSize=15)
+
+
+def get_sentiment_chart(df_app: pd.DataFrame) -> alt.Chart:
+    temp = df_app.dropna(subset=["time_dt"]).copy()
+    temp["ano"] = temp["time_dt"].dt.year
+    temp["pos_count"] = temp["classifications"].apply(
+        lambda c: sum(1 for v in parse_list_cell(c) if v == 1)
+    )
+    temp["neg_count"] = temp["classifications"].apply(
+        lambda c: sum(1 for v in parse_list_cell(c) if v == -1)
+    )
+
+    yearly = (
+        temp.groupby("ano")[["pos_count", "neg_count"]]
+        .sum()
+        .reset_index()
+        .melt(
+            id_vars="ano",
+            value_vars=["pos_count", "neg_count"],
+            var_name="Sentimento",
+            value_name="Frases",
+        )
+    )
+    yearly["Sentimento"] = yearly["Sentimento"].map(
+        {"pos_count": "Positivas", "neg_count": "Negativas"}
+    )
+
+    return (
+        alt.Chart(yearly)
+        .mark_line(point=True)
+        .encode(
+            x=alt.X("ano:O", title="Ano", axis=alt.Axis(labelAngle=0)),
+            y=alt.Y("Frases:Q", title="Quantidade de Frases"),
+            color=alt.Color(
+                "Sentimento:N",
+                scale=alt.Scale(
+                    domain=["Positivas", "Negativas"], range=["#00cf0a", "#e63946"]
+                ),
+            ),
+            tooltip=[
+                alt.Tooltip("ano:O", title="Ano"),
+                alt.Tooltip("Sentimento:N", title="Sentimento"),
+                alt.Tooltip("Frases:Q", title="Frases"),
+            ],
+        )
+        .configure_axis(titleFontSize=15)
+    )
+
+
+def render_bullet_card(title: str, items: list[str]) -> str:
+    rows = "".join(f"<li>{item}</li>" for item in items) if items else "<li>Nenhum registro suficiente.</li>"
+    return (
+        "<div class='aipp-card'>"
+        f"<h4>{html.escape(title)}</h4>"
+        f"<ul class='aipp-list'>{rows}</ul>"
+        "</div>"
+    )
+
+
+# === Page Config ===
+st.set_page_config(page_title="AIpp", page_icon="🤖", layout="centered")
+st.sidebar.success("Selecione uma página acima!")
+
+df = load_reviews_data()
+bot = Image.open(IMAGES_DIR / "bot.png")
+
 st.markdown(
     """
     <style>
     .speech-balloon {
         position: relative;
         background-color: #f9f9f9;
-        color: black;
-        margin: 50px 10px 0 20px;
-        padding: 10px;
+        color: #111;
+        margin: 24px 10px 10px 10px;
+        padding: 12px 14px;
         border-radius: 10px;
-        margin-bottom: 10px;
     }
     .speech-balloon::after {
         content: '';
         position: absolute;
         border-style: solid;
-        border-width: 20px 20px 0 0;
+        border-width: 14px 14px 0 0;
         border-color: #f9f9f9 transparent transparent transparent;
-        right: -20px;
+        right: -14px;
         top: 50%;
         transform: translateY(-50%);
     }
+    .aipp-grid {
+        display: flex;
+        gap: 20px;
+        padding: 8px 0;
+    }
+    .aipp-card {
+        flex: 1;
+        min-width: 0;
+    }
+    .aipp-list {
+        list-style-type: disc;
+        margin-left: 18px;
+        padding-left: 8px;
+    }
     </style>
     """,
-    unsafe_allow_html=True
+    unsafe_allow_html=True,
 )
 
-# Texto do balão
-texto_balao = """\
-<b>Olá, eu sou o AIpp, seu assistente pessoal para análise de sentimentos de aplicativos.</b>\n
-<i>Selecione um aplicativo no menu abaixo para ver o dashboard.</i>
-"""
+st.markdown("<h1 style='text-align: center;'>AIpp</h1>", unsafe_allow_html=True)
+col_left, col_mid, col_right = st.columns([0.5, 2, 1.2])
+col_mid.markdown(
+    '<div class="speech-balloon">'
+    "<b>Olá, eu sou o AIpp, seu assistente de análise de sentimentos e filtração de características sem LLM.</b><br>"
+    "<i>Selecione um aplicativo abaixo para explorar o dashboard.</i>"
+    "</div>",
+    unsafe_allow_html=True,
+)
+col_right.image(bot, use_container_width=True)
 
-speech_balloon(texto_balao)
+app_options = df["app_name"].value_counts().index.tolist()
+selected_app = st.selectbox("Qual App você deseja analisar?", app_options)
 
-# Estilos CSS
-st.markdown("""
-<style>
-    .comments-container {
-        display: flex;
-        flex-direction: row;
-        justify-content: space-between;
-    }
-    
-    .comments-list {
-        list-style-type: disc;
-        margin-left: 20px;
-        padding-left: 10px;
-    }
-    
-    .comments-div {
-        margin-bottom: 20px;
-    }
+df_app = df[df["app_name"] == selected_app].copy()
+st.caption(f"Analisando **{len(df_app):,}** avaliações de **{selected_app}**.")
 
-    .tags-list {
-        list-style-type: disc;
-        margin-left: 20px;
-        padding-left: 10px;
-    }
-</style>
-""", unsafe_allow_html=True)
+# === Donut Charts ===
+c1, c2 = st.columns(2)
+rev_fig = reviews_plot(df_app["classifications"])
+c1.pyplot(rev_fig, transparent=True)
+plt.close(rev_fig)
 
-option = st.selectbox(
-    'Qual App você deseja analisar?',
-    df['app_name'].value_counts().index.tolist()
+sc_fig = score_plot(df_app["score"])
+c2.pyplot(sc_fig, transparent=True)
+plt.close(sc_fig)
+
+# === Non-LLM Discriminative Aspect Extraction ===
+st.subheader("🔍 Características Filtradas (NLP Estatístico — Sem LLM)")
+aspects = compute_app_aspects(selected_app, df_app)
+
+pos_items = [
+    f"<b>{html.escape(a['aspect'])}</b> — {a['approval_pct']:.0f}% pos "
+    f"({a['positive_mentions']}+ / {a['negative_mentions']}-)"
+    for a in aspects["positive"]
+]
+neg_items = [
+    f"<b>{html.escape(a['aspect'])}</b> — {100 - a['approval_pct']:.0f}% neg "
+    f"({a['positive_mentions']}+ / {a['negative_mentions']}-)"
+    for a in aspects["negative"]
+]
+
+st.markdown(
+    "<div class='aipp-grid'>"
+    + render_bullet_card("Características Positivas", pos_items)
+    + render_bullet_card("Características Negativas", neg_items)
+    + "</div>",
+    unsafe_allow_html=True,
 )
 
-df = df[df['app_name'] == option]
-app_tags = app_tags[[option, 'sentiment']] #Dataframe com as tags positivas e negativas dos apps
+aspects_chart = get_aspects_chart(aspects)
+if aspects_chart is not None:
+    st.altair_chart(aspects_chart, use_container_width=True)
 
-col1, col2 = st.columns(2)
+# === Top Positive & Negative Sentences ===
+st.subheader("💬 Frases Mais Curtidas por Polaridade")
+top_pos_sents = [html.escape(s) for s in extract_top_sentences(df_app["positive_sentences"], limit=5)]
+top_neg_sents = [html.escape(s) for s in extract_top_sentences(df_app["negative_sentences"], limit=5)]
 
-classifications = df['classifications'].apply(lambda x: ast.literal_eval(x))
-reviews_fig = reviews_plot(classifications)
-col1.pyplot(reviews_fig, transparent=True)
+st.markdown(
+    "<div class='aipp-grid'>"
+    + render_bullet_card("Principais Positivos", top_pos_sents)
+    + render_bullet_card("Principais Negativos", top_neg_sents)
+    + "</div>",
+    unsafe_allow_html=True,
+)
 
-fig = score_plot(df['score'].value_counts())
-col2.pyplot(fig, transparent=True)
+# === Time Series Dashboards ===
+st.subheader("📈 Evolução Temporal")
+st.write("**Média das pontuações por ano:**")
+st.altair_chart(get_scores_chart(df_app), use_container_width=True)
 
-div_positive_tags = "<div class='tags-div' style='flex: 1; min-width: 0;'>"
-div_positive_tags += "<h4>Características Positivas:</h4>"
-div_positive_tags += "<ul class='tags-list'>"
-
-app_pos_tags = app_tags.loc[app_tags['sentiment'] == 1][option] #Separa as tags positivas
-app_pos_tags = list(app_pos_tags.values)
-
-for item in app_pos_tags:
-    item = eval(item)
-    div_positive_tags += f"<li>{item[0].capitalize()}</li>"
-
-div_positive_tags += "</ul>"
-div_positive_tags += "</div>"
-
-div_negative_tags = "<div class='tags-div' style='flex: 1; min-width: 0;'>"
-div_negative_tags += "<h4>Características Negativas:</h4>"
-div_negative_tags += "<ul class='tags-list'>"
-
-app_neg_tags = app_tags.loc[app_tags['sentiment'] == 0][option] #Separa as tags negativas
-app_neg_tags = list(app_neg_tags.values)
-
-for item in app_neg_tags:
-    item = eval(item)
-    div_negative_tags += f"<li>{item[0].capitalize()}</li>"
-
-div_negative_tags += "</ul>"
-div_negative_tags += "</div>"
-
-div_tags = "<div style='display: flex; padding: 10px;'>"
-div_tags += div_positive_tags
-div_tags += div_negative_tags
-div_tags += "</div>"
-st.markdown(div_tags, unsafe_allow_html=True)
-
-# DO NOT ALTER df_chart. This is the df that's going to be passed to all chart functions
-df_chart = df
-
-df = df.head(10)
-positive = df['positive_sentences'].apply(lambda x: x[1:-1].split("',"))
-negative = df['negative_sentences'].apply(lambda x: x[1:-1].split("',"))
-
-# Exibição dos comentários
-div_positive = "<div class='comments-div' style='flex: 1; min-width: 0;'>"
-div_positive += "<h4>Principais Positivos:</h4>"
-div_positive += "<ul class='comments-list'>"
-
-for comentario in positive[:5]:
-    if comentario[0] != '':
-        div_positive += f"<li>{comentario[0]}</li>"
-    else:
-        comentario = positive.iloc[5]
-        div_positive += f"<li>{comentario[0]}</li>"
-
-div_positive += "</ul>"
-div_positive += "</div>"
-
-div_negative = "<div class='comments-div' style='flex: 1; min-width: 0;'>"
-div_negative += "<h4>Principais Negativos:</h4>"
-div_negative += "<ul class='comments-list'>"
-
-for comentario in negative[:5]:
-    if comentario[0] != '':
-        div_negative += f"<li>{comentario[0]}</li>"
-    else:
-        comentario = positive.iloc[5]
-        div_negative += f"<li>{comentario[0]}</li>"
-
-div_negative += "</ul>"
-div_negative += "</div>"
-
-div_comentarios = "<div style='display: flex; padding: 10px;'>"
-div_comentarios += div_positive
-div_comentarios += div_negative
-div_comentarios += "</div>"
-
-st.markdown(div_comentarios, unsafe_allow_html=True)
-
-# ==================================================================
-#                              Dashboard
-# ==================================================================
-
-def get_time(df):
-    # Convert "time" column to datetime type
-    df['time'] = pd.to_datetime(df['time'], dayfirst=True)
-    return df
-
-# Prepares everything to plot the time series
-def get_scores_chart(df):
-    df = get_time(df)
-    # Group the data by year and calculate the mean value
-    mean_df = df.groupby(df['time'].dt.year)['score'].mean().reset_index()
-
-    # Defining parameters for the mouse hover function
-    hover = alt.selection_point(
-        on='mouseover',
-        fields=['score'],
-        nearest=True
-    )
-
-    # Create the Altair time series plot
-    chart = alt.Chart(mean_df).mark_line().encode(
-        x=alt.X('time:O', title='Ano'),
-        y=alt.Y('score:Q', title='Pontuação', axis = alt.Axis(format='~s', ))
-    )
-
-    # Adds the little funny dots to the nearest data point plotted on the graph
-    points = chart.transform_filter(hover).mark_circle(size=65)
-
-    # Defining parameters for the tooltips used on the mouse hover function
-    tooltips = (
-        alt.Chart(mean_df)
-        .mark_rule()
-        .encode(
-            x="time:O",
-            y="score:Q",
-            opacity=alt.condition(hover, alt.value(0.3), alt.value(0)),
-            tooltip=[
-                alt.Tooltip("time:O", title="Ano"),
-                alt.Tooltip("score:O", title="Pontuação"),
-            ],
-        )
-        .add_selection(hover)
-    )
-
-    # Combining all features of the plot
-    layer_chart = alt.layer(chart, points, tooltips).interactive()
-    return layer_chart
-
-# This function makes my head hurt and my knees weak
-# In here we calculate the mean of the sentiment values, the ammount of positive values and the ammount of negative values
-# After that, the function joins everything in a single graph and returns it
-def get_sentiment_chart(df):
-    # Converting the "classifications" column value to a literal list
-    df['classifications'] = df['classifications'].apply(lambda x: ast.literal_eval(x))
-    # Sum all values of "classifications"
-    df['classifications_sum'] = df['classifications'].apply(sum)
-
-    # Get the sum of positive values and group them by year
-    positive_sum = df[df['classifications_sum'] > 0].groupby(df['time'].dt.year)['classifications_sum'].sum().reset_index()
-    # Create chart based on positive_sum
-    positive_chart = alt.Chart(positive_sum).mark_line(color='green').encode(
-        x=alt.X('time:O', title='Ano'),
-        y=alt.Y('classifications_sum:Q', title='Pontuação', axis = alt.Axis(format='~s', )),
-    )
-
-    # Get the sum of negative values and group them by year
-    negative_sum = df[df['classifications_sum'] < 0].groupby(df['time'].dt.year)['classifications_sum'].sum().reset_index()
-    # Create chart based on negative_sum
-    negative_chart = alt.Chart(negative_sum).mark_line(color='red').encode(
-        x=alt.X('time:O'),
-        y=alt.Y('classifications_sum:Q'),
-    )
-    
-    # Defining parameters for the mouse hover function
-    hover = alt.selection_multi(
-        on='mouseover',
-        fields=['classifications_sum'],
-        nearest=True
-    )
-
-    positive_points = positive_chart.transform_filter(hover).mark_circle(size=65)
-
-    # Defining parameters for the tooltips used on the mouse hover function
-    positive_tooltips = (
-        alt.Chart(positive_sum)
-        .mark_rule()
-        .encode(
-            x="time:O",
-            y="classifications_sum:Q",
-            opacity=alt.condition(hover, alt.value(0.3), alt.value(0)),
-            tooltip=[
-                alt.Tooltip("time:O", title="Ano"),
-                alt.Tooltip("classifications_sum:O", title="Pontuação"),
-            ],
-        )
-        .add_selection(hover)
-    )
-
-    # Combining all features of the plot
-    layer_chart = alt.layer(negative_chart, positive_tooltips, positive_points, positive_chart).interactive()
-    return layer_chart
-
-
-scores_chart = get_scores_chart(df_chart)
-
-# Wizardry to make font size bigger, can't do it elsewhere or streamlit will get angry
-scores_chart = scores_chart.configure_axisX(
-        labelAngle=0,
-        titleFontSize=18
-    )
-scores_chart = scores_chart.configure_axisY(
-        titleFontSize=18
-    )
-
-st.write("Média das pontuações:")
-# Plotting the score time series
-st.altair_chart(scores_chart.interactive(), use_container_width=True)
-
-sentiment_chart = get_sentiment_chart(df_chart)
-
-# SSDD
-sentimen_chart = sentiment_chart.configure_axisX(
-        labelAngle=0,
-        titleFontSize=18
-    )
-sentiment_chart = sentiment_chart.configure_axisY(
-        titleFontSize=18
-    )
-
-st.write("Soma das reviews:")
-st.altair_chart(sentiment_chart, use_container_width=True)
+st.write("**Volume de frases positivas vs. negativas por ano:**")
+st.altair_chart(get_sentiment_chart(df_app), use_container_width=True)
